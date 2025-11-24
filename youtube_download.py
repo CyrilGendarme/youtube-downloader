@@ -1,14 +1,13 @@
 import os
-import re
-
-from pytubefix import YouTube, Playlist
-from pytubefix.cli import on_progress
-
-from .config import NOTES_FILE_NAME, ressources_dir
-from submodules.python_helpers.helpers_python.files_mgmt import *
+from yt_dlp import YoutubeDL
+from config import NOTES_FILE_NAME, ressources_dir
+from submodules.python_helpers.helpers_python.files_mgmt import (
+    try_create_dir,
+    create_file_if_inexistant,
+)
 from submodules.python_helpers.helpers_python.Logger import Logger
 from submodules.python_helpers.helpers_python.SingletonMeta import SingletonMeta
-
+import re
 
 # ============================================================
 # Helpers
@@ -22,7 +21,7 @@ def sanitize_filename(filename: str) -> str:
 
 def add_to_notes(directory: str, line: str):
     path = os.path.join(directory, NOTES_FILE_NAME)
-    with open(path, "a") as f:
+    with open(path, "a", encoding="utf-8") as f:
         f.write(line + "\n")
 
 
@@ -30,254 +29,156 @@ def note_contains(directory: str, line: str) -> bool:
     path = os.path.join(directory, NOTES_FILE_NAME)
     if not os.path.exists(path):
         return False
-
-    with open(path, "r") as f:
-        for l in f:
-            if l.strip() == line:
-                return True
-    return False
-
-
-def safe_remove(path: str):
-    """Remove file only if it exists."""
-    if os.path.exists(path):
-        try:
-            os.remove(path)
-        except:
-            pass
+    with open(path, "r", encoding="utf-8") as f:
+        return any(l.strip() == line for l in f)
 
 
 # ============================================================
-# Core Logic — BASIC VIDEO DOWNLOAD
+# Core Logic using yt-dlp
 # ============================================================
 
 
-def download_video(
-    url: str,
-    save_path: str,
-    accepted_resolutions=["2160p", "1440p", "1080p"],
-    accepted_codecs=["vp9"],
-):
-    """
-    Download raw video (no processing).
-    Picks best matching stream.
-    """
+def download_video(url: str, save_path: str, accepted_resolutions=None):
     logger = SingletonMeta.get_instance(Logger)
+    accepted_resolutions = accepted_resolutions or ["2160p", "1440p", "1080p"]
+
+    ydl_opts = {
+        "outtmpl": os.path.join(save_path, "%(title)s.%(ext)s"),
+        "format": "bestvideo+bestaudio/best",
+        "merge_output_format": "mp4",
+        "noplaylist": True,
+        "quiet": True,
+        "progress_hooks": [
+            lambda d: (
+                logger.log(f"[Video] Downloading {d.get('filename', '')}", level=2)
+                if d["status"] == "downloading"
+                else None
+            )
+        ],
+    }
 
     try:
-        yt = YouTube(url, on_progress_callback=on_progress)
-        title = sanitize_filename(yt.title)
-
-        # Skip if already downloaded (noted)
-        if note_contains(save_path, title):
-            logger.log(f"[Video] Skipping (already downloaded): {title}", level=3)
-            return
-
-        filename = sanitize_filename(title) + ".mp4"
-        filepath = os.path.join(save_path, filename)
-
-        # Pick best stream that matches accepted resolution & codec
-        matched = None
-        for stream in yt.streams.filter(progressive=True):
-            if stream.resolution in accepted_resolutions:
-                matched = stream
-                break
-
-        if matched is None:
-            # fallback: best progressive mp4
-            matched = (
-                yt.streams.filter(progressive=True)
-                .order_by("resolution")
-                .desc()
-                .first()
-            )
-
-        if matched is None:
-            logger.log(f"[Video] No progressive mp4 streams found for {title}", level=4)
-            return
-
-        logger.log(f"[Video] Downloading {title} ({matched.resolution})", level=1)
-
-        matched.download(output_path=save_path, filename=filename)
-
-        add_to_notes(save_path, title)
-        logger.log(f"[Video] Saved: {filepath}", level=1)
-
-        return filepath
-
+        with YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            title = sanitize_filename(info["title"])
+            if note_contains(save_path, title):
+                logger.log(f"[Video] Skipping (already downloaded): {title}", level=3)
+                return
+            ydl.download([url])
+            add_to_notes(save_path, title)
+            logger.log(f"[Video] Saved: {title}", level=1)
+            return os.path.join(save_path, f"{title}.mp4")
     except Exception as e:
         logger.log(f"[Video] Error: {e}", level=4)
         return None
 
 
-# ============================================================
-# BASIC PLAYLIST DOWNLOAD
-# ============================================================
-
-
-def download_playlist(
-    url: str,
-    save_path: str,
-    accepted_resolutions=["2160p", "1440p", "1080p"],
-    accepted_codecs=["vp9"],
-):
+def download_playlist(url: str, save_path: str):
     logger = SingletonMeta.get_instance(Logger)
 
-    try:
-        pl = Playlist(url)
-
-        for yt in pl.videos:
-            title = sanitize_filename(yt.title)
-
-            if note_contains(save_path, title):
-                logger.log(f"[Playlist] Skipping (exists): {title}", level=3)
-                continue
-
-            logger.log(f"[Playlist] Downloading: {title}", level=1)
-
-            download_video(
-                yt.watch_url,
-                save_path,
-                accepted_resolutions,
-                accepted_codecs,
+    ydl_opts = {
+        "format": "bestvideo+bestaudio/best",
+        "merge_output_format": "mp4",
+        "quiet": True,
+        "progress_hooks": [
+            lambda d: (
+                logger.log(f"[Playlist] Downloading {d.get('filename', '')}", level=2)
+                if d["status"] == "downloading"
+                else None
             )
-
-    except Exception as e:
-        logger.log(f"Critical error in playlist download: {e}", level=4)
-
-
-# ============================================================
-# AUDIO → MP3 DOWNLOAD
-# ============================================================
-
-
-def download_audio_as_mp3(
-    url: str,
-    save_path: str,
-    filename: str | None = None,
-    use_notes: bool = True,
-):
-    """
-    Download ONLY the audio in the best quality,
-    convert it to .mp3, and save it.
-    """
-    logger = SingletonMeta.get_instance(Logger)
-    temp_audio_path = None
+        ],
+    }
 
     try:
-        yt = YouTube(url, on_progress_callback=on_progress)
-        video_title = sanitize_filename(yt.title)
-
-        # Skip if already downloaded
-        if use_notes and note_contains(save_path, video_title):
-            logger.log(f"[Audio] Skipping (already done): {video_title}", level=3)
-            return
-
-        # Determine final filename
-        if filename is None:
-            filename = video_title
-
-        mp3_path = os.path.join(save_path, filename + ".mp3")
-        temp_audio_path = os.path.join(save_path, filename + ".tmp")
-
-        # Pick best audio stream
-        best_audio = yt.streams.filter(only_audio=True).order_by("abr").desc().first()
-
-        if not best_audio:
-            logger.log(f"[Audio] No audio streams found for {url}", level=4)
-            return
-
-        logger.log(
-            f"[Audio] Best audio: {best_audio.mime_type}, {best_audio.abr}",
-            level=2,
-        )
-
-        # Download temporary file
-        best_audio.download(
-            output_path=save_path,
-            filename=filename + ".tmp",
-        )
-
-        # Convert to MP3 using ffmpeg-based helper
-        convert_video(
-            temp_audio_path,
-            temp_audio_path.split(".")[-1],
-            "mp3",
-            mp3_path,
-        )
-
-        safe_remove(temp_audio_path)
-
-        if use_notes:
-            add_to_notes(save_path, video_title)
-
-        logger.log(f"[Audio] Saved MP3: {mp3_path}", level=1)
-        return mp3_path
-
+        with YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            for entry in info.get("entries", []):
+                title = sanitize_filename(entry["title"])
+                if note_contains(save_path, title):
+                    logger.log(
+                        f"[Playlist] Skipping (already downloaded): {title}", level=3
+                    )
+                    continue
+                ydl.download([entry["webpage_url"]])
+                add_to_notes(save_path, title)
+                logger.log(f"[Playlist] Saved: {title}", level=1)
     except Exception as e:
-        logger.log(f"[Audio] Critical error: {e}", level=4)
-        safe_remove(temp_audio_path)
+        logger.log(f"[Playlist] Error: {e}", level=4)
+
+
+def download_audio_as_mp3(url: str, save_path: str, filename: str = None):
+    logger = SingletonMeta.get_instance(Logger)
+
+    ydl_opts = {
+        "format": "bestaudio/best",
+        "outtmpl": os.path.join(save_path, "%(title)s.%(ext)s"),
+        "postprocessors": [
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "192",
+            }
+        ],
+        "quiet": True,
+        "progress_hooks": [
+            lambda d: (
+                logger.log(f"[Audio] Downloading {d.get('filename', '')}", level=2)
+                if d["status"] == "downloading"
+                else None
+            )
+        ],
+    }
+
+    try:
+        with YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            title = sanitize_filename(info["title"])
+            final_name = filename or title
+            if note_contains(save_path, title):
+                logger.log(f"[Audio] Skipping (already downloaded): {title}", level=3)
+                return
+            if filename:
+                ydl_opts["outtmpl"] = os.path.join(save_path, filename + ".mp3")
+            ydl.download([url])
+            add_to_notes(save_path, title)
+            logger.log(f"[Audio] Saved MP3: {final_name}", level=1)
+            return os.path.join(save_path, f"{final_name}.mp3")
+    except Exception as e:
+        logger.log(f"[Audio] Error: {e}", level=4)
         return None
 
 
 # ============================================================
-# MAIN
+# MAIN for tests
 # ============================================================
 
 if __name__ == "__main__":
-    save_root = os.path.join(ressources_dir, "vid")
 
-    # -----------------------------------------
-    # Dummy examples
-    # -----------------------------------------
-
-    # Format: [("category_name", "youtube_url"), ...]
+    # Example content
     videos = [
-        ("science", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
-        ("music_video", "https://www.youtube.com/watch?v=9bZkp7q19f0"),
+        # ("science", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
     ]
-
     playlists = [
-        ("math_course", "https://www.youtube.com/playlist?list=PLxxxxxx123123"),
+        # ("math_course", "https://www.youtube.com/playlist?list=PLu0W_9lII9ah7DDtYtflgwMwpT3xmjXY9"),
     ]
-
     audios = [
-        ("podcasts", "https://www.youtube.com/watch?v=jNQXAC9IVRw"),
-        ("lectures", "https://www.youtube.com/watch?v=aqz-KE-bpKQ"),
+        ("hard_groove", "https://www.youtube.com/watch?v=P6_OcwgO6js"),
     ]
 
-    # -----------------------------------------
-    # VIDEO DOWNLOADS
-    # -----------------------------------------
     for category, url in videos:
-        directory = os.path.join(save_root, category)
+        directory = os.path.join(ressources_dir, category)
         try_create_dir(directory)
         create_file_if_inexistant(os.path.join(directory, NOTES_FILE_NAME))
-
         download_video(url, directory)
 
-    # -----------------------------------------
-    # PLAYLIST DOWNLOADS
-    # -----------------------------------------
     for category, url in playlists:
-        directory = os.path.join(save_root, category)
+        directory = os.path.join(ressources_dir, category)
         try_create_dir(directory)
         create_file_if_inexistant(os.path.join(directory, NOTES_FILE_NAME))
-
         download_playlist(url, directory)
 
-    # -----------------------------------------
-    # AUDIO-ONLY DOWNLOADS (MP3)
-    # -----------------------------------------
     for category, url in audios:
-        directory = os.path.join(save_root, category)
+        directory = os.path.join(ressources_dir, category)
         try_create_dir(directory)
         create_file_if_inexistant(os.path.join(directory, NOTES_FILE_NAME))
-
-        # auto filename (based on video title)
-        download_audio_as_mp3(
-            url=url,
-            save_path=directory,
-            filename=None,
-            use_notes=True,
-        )
+        download_audio_as_mp3(url, directory)
