@@ -1,0 +1,3 @@
+[submodule "submodules/python_helpers"]
+	path = submodules/python_helpers
+	url = git@gitlab.com:python930813/helpers-python.git
